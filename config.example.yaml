@@ -1,0 +1,53 @@
+# Core Settings
+
+trading_mode: "paper"               # "paper" or "live"
+base_url: "https://paper-api.alpaca.markets"  # Overrides for live: "https://api.alpaca.markets"
+
+
+# Trading Universe
+tickers: ["all"]                   # Or list: ["AAPL", "GOOGL"]
+num_stocks: 50                     # Stocks to analyze
+max_trading_stocks: 3              # Top 3 by score
+asset_class: "us_equity"
+tradable_only: true
+exclude_otc: true
+
+# Data Fetching
+start_date: "2024-09-25"           # 1 year back
+end_date: "2025-09-25"
+timeframe: "1Hour"                 # For ML training
+scan_interval: 300                 # Seconds (5 min)
+batch_size: 200
+enable_caching: true         # Enable CSV caching
+cache_staleness_days: 7      # Refetch if cache older than 7 days
+cache_models: true
+# Model Training
+model_type: "random_forest"        # "random_forest", "gradient_boosting"
+train_features: ["close", "sma20", "rsi14", "macd", "volume", "volatility"]
+train_target: "close"
+train_split: 0.8
+retrain_interval: 7                # Days
+n_estimators: 100                  # RF params
+max_depth: 10
+parallel_jobs: 4                   # Concurrent training
+
+# Strategy
+strategy_type: "ml_momentum"
+lookback_period: 20
+prediction_threshold: 0.005        # 0.5% price move
+
+# Risk Management
+initial_capital: 200.0             # USD
+risk_per_trade: 0.02               # 2%
+stop_loss_pct: 0.02                # 2%
+take_profit_pct: 0.04              # 4%
+max_position_pct: 0.33             # 33% per stock (3 positions)
+leverage: 2.0                      # Optional, conservative
+
+# Logging
+log_level: "INFO"
+log_file: "trading_bot.log"
+
+# Simulation
+slippage_pct: 0.001
+commission_per_share: 0.0

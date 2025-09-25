@@ -1,0 +1,9 @@
+alpaca-py
+pandas
+numpy
+PyYAML
+asyncio-throttle
+loguru
+scikit-learn
+joblib # For concurrent training
+python-dotenv
