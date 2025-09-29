@@ -6,6 +6,13 @@ logs/
 __pycache__/
 *.pyc
 *.log *.csv *.h5 *.pkl
-.vscode/ .idea/ *.sublime-project *.sublime-workspace
-pycache/ *.pyc *.pyo *.pyd .Python build/ dist/ *.egg-info/ *.egg
-data_cache/ model_cache/
+.vscode/
+pycache/
+*.pyo *.pyd 
+.Python build/ 
+dist/ 
+*.egg-info/ 
+*.egg
+data_cache/
+model_cache/
+.idea/ *.sublime-project *.sublime-workspace
