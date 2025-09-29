@@ -1,204 +1,194 @@
 """
-Data fetching with Alpaca APIs and CSV caching in data/ folder.
+Data fetching module for the trading bot.
 """
-from datetime import datetime, timedelta
-from typing import List, Dict, Optional
-import asyncio
+from typing import Dict, List
 import pandas as pd
-import os
-from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockBarsRequest
-from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
-from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import GetAssetsRequest
-from alpaca.trading.enums import AssetClass, AssetStatus
 from loguru import logger
-from utils import throttle
+import yfinance as yf
+from datetime import datetime, timedelta
+import time
+import os
 
 
 class DataFetcher:
     """
-    Handles historical data fetching with CSV caching in data/.
-
-    Caches data to data/{ticker}.csv for reuse.
-    Loads from cache if file exists and not stale; fetches and saves otherwise.
+    Fetches historical market data for specified tickers.
 
     Args:
-        config (Dict): Loaded config with enable_caching, cache_staleness_days, etc.
+        config (Dict): Configuration dictionary with data settings.
     """
     def __init__(self, config: Dict):
         self.config = config
-        self.stock_client = StockHistoricalDataClient(
-            api_key=config["api_key"], secret_key=config["api_secret"]
-        )
-        self.trading_client = TradingClient(
-            config["api_key"], config["api_secret"], paper=(config["trading_mode"] == "paper")
-        )
-        self._assets_cache = None
-        self.cache_dir = "data"
-        os.makedirs(self.cache_dir, exist_ok=True)  # Ensure cache dir exists
+        self.timeframe = config.get("timeframe", "1h")
+        end = datetime.now()
+        start = end - timedelta(days=365 * config.get("historical_years", 1))
+        self.start_date = start.strftime("%Y-%m-%d")
+        self.end_date = end.strftime("%Y-%m-%d")
+        self.cache_dir = config.get("cache_dir", "data_cache")
+        if self.config.get("enable_caching", True) and not os.path.exists(self.cache_dir):
+            os.makedirs(self.cache_dir)
+        logger.info(f"DataFetcher initialized with timeframe: {self.timeframe}, start_date: {self.start_date}, end_date: {self.end_date}")
 
-    def _get_cache_path(self, ticker: str) -> str:
+    async def get_tickers(self) -> List[str]:
         """
-        Generate cache file path.
-
-        Args:
-            ticker (str): Stock symbol.
+        Retrieve the list of tickers to trade.
 
         Returns:
-            str: Full path to CSV file (e.g., data/AAPL.csv).
+            List[str]: List of ticker symbols.
         """
-        return os.path.join(self.cache_dir, f"{ticker}.csv")
-
-    def _is_cache_stale(self, file_path: str) -> bool:
-        """
-        Check if cache file is stale (older than cache_staleness_days).
-
-        Args:
-            file_path (str): Path to cache file.
-
-        Returns:
-            bool: True if stale or missing.
-        """
-        if not os.path.exists(file_path):
-            return True
-        cache_age = datetime.now() - datetime.fromtimestamp(os.path.getmtime(file_path))
-        staleness_days = self.config.get("cache_staleness_days", 7)
-        return cache_age > timedelta(days=staleness_days)
-
-    def _load_from_cache(self, ticker: str) -> Optional[pd.DataFrame]:
-        """
-        Load data from cache if available and not stale.
-
-        Args:
-            ticker (str): Stock symbol.
-
-        Returns:
-            Optional[pd.DataFrame]: Loaded DataFrame or None if stale/missing.
-        """
-        if not self.config.get("enable_caching", True):
-            return None
-        file_path = self._get_cache_path(ticker)
-        if self._is_cache_stale(file_path):
-            logger.info(f"Cache stale for {ticker}; will refetch.")
-            return None
         try:
-            df = pd.read_csv(file_path, index_col=0, parse_dates=True)
-            logger.info(f"Loaded {len(df)} rows from cache for {ticker}.")
-            return df
+            tickers = self.config.get("tickers", [])
+            if not tickers:
+                logger.warning("No tickers specified in config; using default list.")
+                tickers = ["SPY", "QQQ", "IWM", "AAPL", "MSFT"]
+            logger.info(f"Using curated tickers from config: {tickers[:5]}{'...' if len(tickers) > 5 else ''}")
+            return tickers
         except Exception as e:
-            logger.warning(f"Cache load failed for {ticker}: {e}; will refetch.")
-            return None
+            logger.error(f"Error getting tickers: {e}")
+            return []
 
-    def _save_to_cache(self, ticker: str, df: pd.DataFrame) -> None:
+    def _load_data_from_cache(self, ticker: str) -> pd.DataFrame:
         """
-        Save DataFrame to cache.
+        Load cached data for a ticker from CSV.
 
         Args:
-            ticker (str): Stock symbol.
+            ticker (str): Ticker symbol.
+
+        Returns:
+            pd.DataFrame: Cached data or empty DataFrame if not found.
+        """
+        cache_path = os.path.join(self.cache_dir, f"{ticker}.csv")
+        if os.path.exists(cache_path):
+            try:
+                df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
+                logger.debug(f"Loaded cached data for {ticker}: {len(df)} rows")
+                return df
+            except Exception as e:
+                logger.error(f"Error loading cached data for {ticker}: {e}")
+        return pd.DataFrame()
+
+    def _save_data_to_cache(self, ticker: str, df: pd.DataFrame) -> None:
+        """
+        Save data to CSV cache.
+
+        Args:
+            ticker (str): Ticker symbol.
             df (pd.DataFrame): Data to cache.
         """
-        if not self.config.get("enable_caching", True):
-            return
-        file_path = self._get_cache_path(ticker)
+        cache_path = os.path.join(self.cache_dir, f"{ticker}.csv")
         try:
-            df.to_csv(file_path)
-            logger.info(f"Saved {len(df)} rows to cache for {ticker}.")
+            df.to_csv(cache_path)
+            logger.debug(f"Saved data to cache for {ticker}: {len(df)} rows")
         except Exception as e:
-            logger.error(f"Cache save failed for {ticker}: {e}")
+            logger.error(f"Error saving data to cache for {ticker}: {e}")
 
-    @throttle(rate=200, period=60)
-    async def get_tickers(self) -> List[str]:
-        """Fetch tradable tickers."""
-        if self._assets_cache is None:
-            request = GetAssetsRequest(
-                asset_class=AssetClass(self.config.get("asset_class", "us_equity")),
-                status=AssetStatus.ACTIVE if self.config.get("tradable_only", True) else None,
-            )
-            assets = self.trading_client.get_all_assets(request)
-            self._assets_cache = [a for a in assets if a.tradable and a.exchange not in ["OTC"]]
-            logger.info(f"Fetched {len(self._assets_cache)} assets.")
-
-        tickers = [asset.symbol for asset in self._assets_cache]
-        if self.config.get("tickers") == ["all"]:
-            tickers = tickers[: self.config.get("num_stocks", len(tickers))]
-        else:
-            tickers = self.config.get("tickers", [])
-            if self._assets_cache:
-                tickers = [t for t in tickers if any(a.symbol == t for a in self._assets_cache)]
-        logger.info(f"Selected {len(tickers)} tickers: {tickers[:5]}...")
-        return tickers
-
-    async def get_historical_data(self, tickers: List[str]) -> Dict[str, pd.DataFrame]:
+    async def get_historical_data(self, tickers: List[str], update: bool = False) -> Dict[str, pd.DataFrame]:
         """
-        Fetch historical bars with caching.
-
-        Loads from data/{ticker}.csv if available/not stale; fetches/saves otherwise.
+        Fetch historical OHLCV data for the given tickers with retries and caching.
 
         Args:
-            tickers (List[str]): List of symbols.
+            tickers (List[str]): List of ticker symbols.
+            update (bool): If True, append latest data only.
 
         Returns:
-            Dict[str, pd.DataFrame]: {ticker: DataFrame}.
+            Dict[str, pd.DataFrame]: Dictionary of ticker to historical data DataFrame.
         """
         data = {}
         batch_size = self.config.get("batch_size", 200)
-        start = datetime.strptime(self.config["start_date"], "%Y-%m-%d")
-        end = datetime.strptime(self.config.get("end_date", datetime.now().strftime("%Y-%m-%d")), "%Y-%m-%d")
-        
-        # Map config timeframe string to TimeFrame object
-        timeframe_map = {
-            "1Min": TimeFrame(1, TimeFrameUnit.Minute),
-            "5Min": TimeFrame(5, TimeFrameUnit.Minute),
-            "15Min": TimeFrame(15, TimeFrameUnit.Minute),
-            "1Hour": TimeFrame(1, TimeFrameUnit.Hour),
-            "1Day": TimeFrame(1, TimeFrameUnit.Day)
-        }
-        timeframe_str = self.config["timeframe"]
-        if timeframe_str not in timeframe_map:
-            raise ValueError(f"Invalid timeframe '{timeframe_str}' in config.yaml. Supported: {list(timeframe_map.keys())}")
-        timeframe = timeframe_map[timeframe_str]
+        required_columns = ["open", "high", "low", "close", "volume"]
+        max_retries = 6
+        retry_delay = 2
 
         for i in range(0, len(tickers), batch_size):
-            batch = tickers[i : i + batch_size]
+            batch = tickers[i:i + batch_size]
             for ticker in batch:
-                cached_df = self._load_from_cache(ticker)
-                if cached_df is not None:
-                    data[ticker] = cached_df
-                    continue
-                
-                # Fetch if no cache
-                request = StockBarsRequest(
-                    symbol_or_symbols=[ticker],
-                    timeframe=timeframe,
-                    start=start,
-                    end=end,
-                )
-                try:
-                    bars = self.stock_client.get_stock_bars(request)
-                    df = bars.df.xs(ticker, level="symbol") if ticker in bars.df.index.levels[0] else pd.DataFrame()
-                    if not df.empty:
-                        self._save_to_cache(ticker, df)
-                    data[ticker] = df
-                    logger.info(f"Fetched and cached {len(df)} rows for {ticker}.")
-                except Exception as e:
-                    logger.error(f"Failed to fetch data for {ticker}: {e}")
-                    data[ticker] = pd.DataFrame()
-                await asyncio.sleep(0.1)  # Rate-limit politeness
+                df = self._load_data_from_cache(ticker) if self.config.get("enable_caching") else pd.DataFrame()
+                start = self.start_date if not update or df.empty else (df.index[-1] + timedelta(hours=1)).strftime("%Y-%m-%d")
+                for attempt in range(max_retries):
+                    try:
+                        new_df = yf.download(
+                            ticker,
+                            start=start,
+                            end=self.end_date,
+                            interval=self.timeframe,
+                            auto_adjust=True,
+                            threads=True
+                        )
+                        logger.debug(f"yfinance response for {ticker}: type={type(new_df)}, shape={new_df.shape if isinstance(new_df, pd.DataFrame) else 'N/A'}, columns={new_df.columns if hasattr(new_df, 'columns') else new_df}")
+                        if new_df.empty:
+                            logger.warning(f"No data returned for {ticker} on attempt {attempt + 1}")
+                            break
+                        if not isinstance(new_df, pd.DataFrame):
+                            logger.error(f"Unexpected data type for {ticker} on attempt {attempt + 1}: {type(new_df)}")
+                            if attempt < max_retries - 1:
+                                time.sleep(retry_delay * (2 ** attempt))
+                            continue
+                        # Handle potential MultiIndex columns
+                        if isinstance(new_df.columns, pd.MultiIndex):
+                            logger.debug(f"MultiIndex columns detected for {ticker}; flattening to level 0.")
+                            new_df.columns = new_df.columns.get_level_values(0)
+                        if not all(isinstance(col, str) for col in new_df.columns):
+                            logger.error(f"Non-string columns for {ticker} on attempt {attempt + 1}: {new_df.columns}")
+                            if attempt < max_retries - 1:
+                                time.sleep(retry_delay * (2 ** attempt))
+                            continue
+                        new_df.columns = [col.lower() for col in new_df.columns]
+                        column_map = {"adj close": "close"}
+                        new_df = new_df.rename(columns=column_map)
+                        missing_cols = [col for col in required_columns if col not in new_df.columns]
+                        if missing_cols:
+                            logger.error(f"Missing required columns for {ticker} on attempt {attempt + 1}: {missing_cols}")
+                            if attempt < max_retries - 1:
+                                time.sleep(retry_delay * (2 ** attempt))
+                            continue
+                        new_df = new_df[required_columns]
+                        if not df.empty:
+                            df = pd.concat([df, new_df])
+                        else:
+                            df = new_df
+                        df = df[~df.index.duplicated(keep='last')]
+                        data[ticker] = df
+                        if self.config.get("enable_caching"):
+                            self._save_data_to_cache(ticker, df)
+                        logger.info(f"Loaded/updated {len(df)} rows for {ticker} from {start} to {self.end_date}.")
+                        break
+                    except Exception as e:
+                        logger.error(f"Error fetching data for {ticker} on attempt {attempt + 1}: {e}")
+                        if attempt < max_retries - 1:
+                            time.sleep(retry_delay * (2 ** attempt))
+                            continue
+                        break
         return data
 
-    async def select_top_stocks(self, data: Dict[str, pd.DataFrame], n: int) -> List[str]:
-        """Select top N stocks by return/volatility score."""
-        scores = {}
-        lookback = 10
-        for ticker, df in data.items():
-            if len(df) < lookback:
-                continue
-            recent = df.tail(lookback)
-            returns = recent["close"].pct_change().mean() * 100
-            volatility = recent["close"].pct_change().std() * 100
-            score = returns / volatility if volatility > 0 else 0
-            scores[ticker] = score
-        top = sorted(scores, key=scores.get, reverse=True)[:n]
-        logger.info(f"Top {n} stocks: {top}")
-        return top
+    def select_top_stocks(self, data: Dict[str, pd.DataFrame], n: int = None) -> List[str]:
+        """
+        Select the top N stocks based on return / volatility score.
+
+        Args:
+            data (Dict[str, pd.DataFrame]): Historical data for each ticker.
+            n (int): Number of stocks to select (uses config if None).
+
+        Returns:
+            List[str]: List of selected ticker symbols.
+        """
+        try:
+            n = n or self.config.get("num_top_stocks", 5)
+            lookback_hours = self.config.get("score_lookback_days", 30) * self.config.get("trading_hours_per_day", 7)
+            scores = {}
+            for ticker, df in data.items():
+                if len(df) < lookback_hours:
+                    continue
+                recent = df.tail(lookback_hours)
+                returns = recent["close"].pct_change().dropna()
+                if len(returns) == 0:
+                    continue
+                mean_ret = returns.mean()
+                vol = returns.std()
+                score = mean_ret / vol if vol != 0 else 0
+                scores[ticker] = score
+            sorted_tickers = sorted(scores, key=scores.get, reverse=True)[:n]
+            logger.info(f"Top {len(sorted_tickers)} stocks by return/volatility: {sorted_tickers}")
+            return sorted_tickers
+        except Exception as e:
+            logger.error(f"Error selecting top stocks: {e}")
+            return list(data.keys())[:n]

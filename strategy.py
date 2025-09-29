@@ -1,66 +1,128 @@
 """
-ML-based trading strategy.
+Trading strategy module for generating buy/sell signals based on ML predictions.
 """
+from typing import Dict, Optional
 import pandas as pd
-from typing import Dict, Any, Optional
+import numpy as np
 from loguru import logger
 
 
 class MLMomentumStrategy:
-    def __init__(self, lookback: int, threshold: float):
-        self.lookback = lookback
-        self.threshold = threshold
+    """
+    Machine learning momentum strategy for generating trading signals.
 
-    def generate_signals(self, data: pd.DataFrame, model: Optional[Any]) -> Dict[pd.Timestamp, Dict[str, Any]]:
+    Args:
+        config (Dict): Configuration dictionary with strategy settings.
+    """
+    def __init__(self, config: Dict):
+        self.config = config
+        self.sma_period = config.get("sma_period", 20)
+        self.rsi_period = config.get("rsi_period", 14)
+        self.macd_fast = config.get("macd_fast", 12)
+        self.macd_slow = config.get("macd_slow", 26)
+        self.signal_threshold = config.get("signal_threshold", 0.01)
+        logger.info(f"MLMomentumStrategy initialized with sma_period={self.sma_period}, rsi_period={self.rsi_period}")
+
+    def _calculate_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Generate buy/sell signals using ML predictions.
+        Calculate technical indicators for the input DataFrame.
 
         Args:
-            data (pd.DataFrame): Input data with OHLCV and indicators.
-            model: Trained ML model.
+            df (pd.DataFrame): Input data with OHLCV columns.
 
         Returns:
-            Dict[pd.Timestamp, Dict[str, Any]]: Signals with action and price.
+            pd.DataFrame: DataFrame with additional indicator columns.
         """
-        if len(data) < self.lookback or model is None:
-            return {}
+        try:
+            df = df.copy()
+            df["returns"] = df["close"].pct_change()
+            df["volatility"] = df["returns"].rolling(window=20).std()
+            df["sma"] = df["close"].rolling(window=self.sma_period).mean()
+            df["rsi"] = self._compute_rsi(df["close"], self.rsi_period)
+            df["macd"] = self._compute_macd(df["close"])
+            df = df.dropna()
+            logger.debug(f"Calculated indicators for DataFrame: {df.columns.tolist()}")
+            return df
+        except Exception as e:
+            logger.error(f"Error calculating indicators: {e}")
+            return df
 
-        data = data.copy()
-        data["sma20"] = data["close"].rolling(window=20).mean()
-        data["rsi14"] = self.compute_rsi(data["close"], 14)
-        data[["macd", "signal", "hist"]] = self.compute_macd(data["close"])
-        data["volatility"] = data["close"].pct_change().rolling(window=20).std()
-        data = data.dropna()
+    def _compute_rsi(self, prices: pd.Series, period: int) -> pd.Series:
+        """
+        Compute Relative Strength Index (RSI).
 
-        signals = {}
-        features = ["close", "sma20", "rsi14", "macd", "volume", "volatility"]
-        for i in range(len(data) - 1):
-            timestamp = data.index[i]
-            # Pass DataFrame slice to preserve feature names
-            feature_df = data[features].iloc[i:i+1]
-            predicted_price = model.predict(feature_df)[0]
-            current_price = data["close"].iloc[i]
-            action = "buy" if predicted_price > current_price * (1 + self.threshold) else "sell"
-            signals[timestamp] = {"action": action, "price": current_price}
+        Args:
+            prices (pd.Series): Price series.
+            period (int): RSI period.
 
-        prev_action = None
-        for ts in signals:
-            if prev_action == signals[ts]["action"]:
-                signals[ts]["action"] = "hold"
-            prev_action = signals[ts]["action"]
-        return signals
-
-    def compute_rsi(self, prices: pd.Series, period: int = 14) -> pd.Series:
+        Returns:
+            pd.Series: RSI values.
+        """
         delta = prices.diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+        gain = delta.where(delta > 0, 0).rolling(window=period).mean()
+        loss = -delta.where(delta < 0, 0).rolling(window=period).mean()
         rs = gain / loss
         return 100 - (100 / (1 + rs))
 
-    def compute_macd(self, prices: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.DataFrame:
-        ema_fast = prices.ewm(span=fast, adjust=False).mean()
-        ema_slow = prices.ewm(span=slow, adjust=False).mean()
+    def _compute_macd(self, prices: pd.Series) -> pd.Series:
+        """
+        Compute MACD (Moving Average Convergence Divergence).
+
+        Args:
+            prices (pd.Series): Price series.
+
+        Returns:
+            pd.Series: MACD line.
+        """
+        ema_fast = prices.ewm(span=self.macd_fast, adjust=False).mean()
+        ema_slow = prices.ewm(span=self.macd_slow, adjust=False).mean()
         macd = ema_fast - ema_slow
-        signal_line = macd.ewm(span=signal, adjust=False).mean()
-        hist = macd - signal_line
-        return pd.DataFrame({"macd": macd, "signal": signal_line, "hist": hist})
+        return macd
+
+    def generate_signals(self, df: pd.DataFrame, predictions: np.ndarray, config: Dict) -> Optional[pd.DataFrame]:
+        """
+        Generate trading signals based on ML predictions and technical indicators.
+
+        Args:
+            df (pd.DataFrame): Historical data with OHLCV columns.
+            predictions (np.ndarray): Predicted prices from ML model.
+            config (Dict): Configuration dictionary with strategy settings.
+
+        Returns:
+            Optional[pd.DataFrame]: DataFrame with signal and price columns, or None if failed.
+        """
+        try:
+            df = self._calculate_indicators(df)
+            if df.empty:
+                logger.error("No valid data after calculating indicators")
+                return None
+
+            # Trim DataFrame to match predictions length
+            if len(predictions) != len(df):
+                logger.warning(f"Predictions length ({len(predictions)}) does not match DataFrame length ({len(df)})")
+                if len(predictions) < len(df):
+                    df = df.iloc[-len(predictions):].copy()
+                else:
+                    logger.error(f"Predictions length ({len(predictions)}) exceeds DataFrame length ({len(df)})")
+                    return None
+
+            # Create signals DataFrame
+            signals = pd.DataFrame(index=df.index)
+            signals["price"] = df["close"]
+            signals["predicted_price"] = predictions
+            signals["price_change"] = signals["predicted_price"] / signals["price"] - 1
+            signals["rsi"] = df["rsi"]
+            signals["macd"] = df["macd"]
+
+            # Generate buy/sell signals
+            signals["signal"] = 0  # 0: hold, 1: buy, -1: sell
+            buy_condition = (signals["price_change"] > self.signal_threshold) & (signals["rsi"] < 70)
+            sell_condition = (signals["price_change"] < -self.signal_threshold) & (signals["rsi"] > 30)
+            signals.loc[buy_condition, "signal"] = 1
+            signals.loc[sell_condition, "signal"] = -1
+
+            logger.debug(f"Generated {len(signals[signals['signal'] != 0])} signals")
+            return signals[["signal", "price"]]
+        except Exception as e:
+            logger.error(f"Error generating signals: {e}")
+            return None

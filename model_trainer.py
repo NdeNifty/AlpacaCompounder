@@ -1,176 +1,265 @@
 """
-Concurrent model training with joblib and model caching in models/ folder.
+Model training module for the AlpacaCompounder trading bot.
 """
-from typing import Dict, Any, List
+from typing import Dict, List, Optional
 import pandas as pd
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.preprocessing import StandardScaler
+import tensorflow as tf
+from tensorflow.keras.models import Model, load_model
+from tensorflow.keras.layers import Input, LSTM, Dense
+import joblib
+from concurrent.futures import ThreadPoolExecutor
 import os
-import pickle
-from datetime import datetime, timedelta
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.model_selection import train_test_split
-from joblib import Parallel, delayed
 from loguru import logger
 
 
 class ModelTrainer:
     """
-    Trains Random Forest models and caches them in models/{ticker}.pkl.
-
-    Loads from cache if available and not stale; trains and saves otherwise.
+    Trains and manages machine learning models for stock price prediction.
 
     Args:
-        config (Dict): Loaded config with cache_models, cache_staleness_days, etc.
+        config (Dict): Configuration dictionary with model settings.
     """
     def __init__(self, config: Dict):
         self.config = config
-        self.model_dir = "models"
-        os.makedirs(self.model_dir, exist_ok=True)  # Ensure model dir exists
+        self.model_types = config.get("model_types", ["random_forest"])
+        self.model_cache_dir = config.get("model_cache_dir", "model_cache")
+        self.features = config.get("features", ["open", "high", "low", "close", "volume", "returns", "volatility"])
+        self.target = config.get("target", "close")
+        self.lstm_sequence_length = config.get("lstm_sequence_length", 10)
+        self.parallel_jobs = config.get("parallel_jobs", 4)
+        os.makedirs(self.model_cache_dir, exist_ok=True)
+        logger.info(f"ModelTrainer initialized with model_types={self.model_types}")
 
-    def _get_model_path(self, ticker: str) -> str:
+    def _calculate_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Generate model file path.
+        Calculate technical indicators for the input DataFrame.
 
         Args:
-            ticker (str): Stock symbol.
+            df (pd.DataFrame): Input data with OHLCV columns.
 
         Returns:
-            str: Full path to pickled model (e.g., models/AAPL.pkl).
+            pd.DataFrame: DataFrame with additional indicator columns.
         """
-        return os.path.join(self.model_dir, f"{ticker}.pkl")
-
-    def _is_model_stale(self, file_path: str) -> bool:
-        """
-        Check if model file is stale (older than cache_staleness_days).
-
-        Args:
-            file_path (str): Path to model file.
-
-        Returns:
-            bool: True if stale or missing.
-        """
-        if not os.path.exists(file_path):
-            return True
-        model_age = datetime.now() - datetime.fromtimestamp(os.path.getmtime(file_path))
-        staleness_days = self.config.get("cache_staleness_days", 7)
-        return model_age > timedelta(days=staleness_days)
-
-    def _load_model_from_cache(self, ticker: str) -> Optional[Any]:
-        """
-        Load model from cache if available and not stale.
-
-        Args:
-            ticker (str): Stock symbol.
-
-        Returns:
-            Optional[Any]: Loaded model or None if stale/missing.
-        """
-        if not self.config.get("cache_models", True):
-            return None
-        file_path = self._get_model_path(ticker)
-        if self._is_model_stale(file_path):
-            logger.info(f"Model cache stale for {ticker}; will retrain.")
-            return None
         try:
-            with open(file_path, "rb") as f:
-                model = pickle.load(f)
-            logger.info(f"Loaded cached model for {ticker}.")
-            return model
+            df = df.copy()
+            df["returns"] = df["close"].pct_change()
+            df["volatility"] = df["returns"].rolling(window=20).std()
+            df = df.dropna()
+            return df
         except Exception as e:
-            logger.warning(f"Model cache load failed for {ticker}: {e}; will retrain.")
-            return None
+            logger.error(f"Error calculating indicators: {e}")
+            return df
 
-    def _save_model_to_cache(self, ticker: str, model: Any) -> None:
+    def _prepare_data(self, df: pd.DataFrame, model_type: str) -> tuple:
         """
-        Save model to cache.
+        Prepare data for model training.
 
         Args:
-            ticker (str): Stock symbol.
-            model: Trained model to cache.
-        """
-        if not self.config.get("cache_models", True):
-            return
-        file_path = self._get_model_path(ticker)
-        try:
-            with open(file_path, "wb") as f:
-                pickle.dump(model, f)
-            logger.info(f"Saved model to cache for {ticker}.")
-        except Exception as e:
-            logger.error(f"Model cache save failed for {ticker}: {e}")
-
-    def train_model(self, data: pd.DataFrame, ticker: str) -> Any:
-        """
-        Train a single Random Forest model or load from cache.
-
-        Args:
-            data (pd.DataFrame): Input data with OHLCV and indicators.
-            ticker (str): Stock symbol.
+            df (pd.DataFrame): Input data with features and target.
+            model_type (str): Model type (e.g., 'random_forest', 'lstm').
 
         Returns:
-            Any: Trained or cached model, or None if insufficient data.
+            tuple: (X, y, scaler) or (X, y, None) for LSTM.
         """
-        # Check cache first
-        cached_model = self._load_model_from_cache(ticker)
-        if cached_model is not None:
-            return cached_model
+        try:
+            df = self._calculate_indicators(df)
+            if df.empty:
+                logger.error("Empty DataFrame after indicator calculation")
+                return None, None, None
 
-        if len(data) < self.config["lookback_period"]:
-            logger.warning(f"Not enough data for {ticker}: {len(data)} rows")
-            return None
+            X = df[self.features].values
+            y = df[self.target].values
 
-        data = data.copy()
-        data["sma20"] = data["close"].rolling(window=20).mean()
-        data["rsi14"] = self.compute_rsi(data["close"], 14)
-        data[["macd", "signal", "hist"]] = self.compute_macd(data["close"])
-        data["volatility"] = data["close"].pct_change().rolling(window=20).std()
-        data = data.dropna()
+            if model_type != "lstm":
+                scaler = StandardScaler()
+                X = scaler.fit_transform(X)
+                return X, y, scaler
+            else:
+                X_seq = []
+                y_seq = []
+                for i in range(len(X) - self.lstm_sequence_length):
+                    X_seq.append(X[i:i + self.lstm_sequence_length])
+                    y_seq.append(y[i + self.lstm_sequence_length])
+                return np.array(X_seq), np.array(y_seq), None
+        except Exception as e:
+            logger.error(f"Error preparing data: {e}")
+            return None, None, None
 
-        features = self.config["train_features"]
-        target = self.config["train_target"]
-        X = data[features]
-        y = data[target].shift(-1)
-        X = X[:-1]
-        y = y[:-1]
+    def _build_lstm_model(self, input_shape: tuple) -> Model:
+        """
+        Build an LSTM model for price prediction.
 
-        if len(X) < 10:
-            logger.warning(f"Too few samples for {ticker}: {len(X)}")
-            return None
+        Args:
+            input_shape (tuple): Shape of input data (sequence_length, num_features).
 
-        X_train, _, y_train, _ = train_test_split(X, y, train_size=self.config["train_split"], shuffle=False)
-        model = RandomForestRegressor(
-            n_estimators=self.config["n_estimators"], max_depth=self.config["max_depth"], random_state=42
-        )
-        model.fit(X_train, y_train)
-        logger.info(f"Trained model for {ticker}: {len(X_train)} samples")
-        self._save_model_to_cache(ticker, model)
+        Returns:
+            Model: Compiled Keras LSTM model.
+        """
+        inputs = Input(shape=input_shape)
+        x = LSTM(50, return_sequences=True)(inputs)
+        x = LSTM(50)(x)
+        outputs = Dense(1)(x)
+        model = Model(inputs, outputs)
+        model.compile(optimizer="adam", loss="mse", metrics=["mse"])
         return model
 
-    def train_models_concurrent(self, data: Dict[str, pd.DataFrame], tickers: List[str]) -> Dict[str, Any]:
+    def train_model(self, df: pd.DataFrame, ticker: str, model_type: str) -> Optional[Dict]:
         """
-        Train models concurrently, using cache where available.
+        Train a model for a specific ticker and model type.
+
+        Args:
+            df (pd.DataFrame): Historical data for the ticker.
+            ticker (str): Ticker symbol.
+            model_type (str): Model type (e.g., 'random_forest', 'lstm').
+
+        Returns:
+            Optional[Dict]: Trained model and scaler (if applicable).
+        """
+        try:
+            # Check cache first
+            cached_model = self._load_model_from_cache(ticker, model_type)
+            if cached_model:
+                logger.info(f"Loaded cached {model_type} model for {ticker}")
+                return cached_model
+
+            # Prepare data
+            X, y, scaler = self._prepare_data(df, model_type)
+            if X is None or y is None:
+                logger.error(f"Failed to prepare data for {ticker} ({model_type})")
+                return None
+
+            # Train model
+            if model_type == "random_forest":
+                model = RandomForestRegressor(n_estimators=100, random_state=42)
+                model.fit(X, y)
+                result = {"model": model, "scaler": scaler}
+            elif model_type == "gradient_boosting":
+                model = GradientBoostingRegressor(n_estimators=100, random_state=42)
+                model.fit(X, y)
+                result = {"model": model, "scaler": scaler}
+            elif model_type == "lstm":
+                model = self._build_lstm_model((self.lstm_sequence_length, len(self.features)))
+                model.fit(X, y, epochs=10, batch_size=32, verbose=0)
+                result = {"model": model, "scaler": None}
+            else:
+                logger.error(f"Unsupported model type: {model_type}")
+                return None
+
+            # Save model to cache
+            self._save_model_to_cache(ticker, model_type, result)
+            logger.info(f"Trained {model_type} model for {ticker}")
+            return result
+        except Exception as e:
+            logger.error(f"Error training model for {ticker} ({model_type}): {e}")
+            return None
+
+    def _save_model_to_cache(self, ticker: str, model_type: str, result: Dict) -> None:
+        """
+        Save model and scaler to cache.
+
+        Args:
+            ticker (str): Ticker symbol.
+            model_type (str): Model type.
+            result (Dict): Dictionary containing model and scaler.
+        """
+        try:
+            if model_type == "lstm":
+                model_path = os.path.join(self.model_cache_dir, f"{ticker}_{model_type}.keras")
+                result["model"].save(model_path)
+            else:
+                model_path = os.path.join(self.model_cache_dir, f"{ticker}_{model_type}.pkl")
+                joblib.dump(result, model_path)
+            logger.debug(f"Saved model for {ticker} ({model_type}) to {model_path}")
+        except Exception as e:
+            logger.error(f"Error saving model for {ticker} ({model_type}): {e}")
+
+    def _load_model_from_cache(self, ticker: str, model_type: str) -> Optional[Dict]:
+        """
+        Load model and scaler from cache.
+
+        Args:
+            ticker (str): Ticker symbol.
+            model_type (str): Model type.
+
+        Returns:
+            Optional[Dict]: Loaded model and scaler, or None if not found or error.
+        """
+        try:
+            model_path = os.path.join(self.model_cache_dir, f"{ticker}_{model_type}.{'keras' if model_type == 'lstm' else 'pkl'}")
+            if not os.path.exists(model_path):
+                return None
+            if model_type == "lstm":
+                model = load_model(model_path)
+                return {"model": model, "scaler": None}
+            else:
+                return joblib.load(model_path)
+        except Exception as e:
+            logger.error(f"Error loading cached model for {ticker} ({model_type}) from {model_path}: {e}")
+            return None
+
+    def train_models_concurrent(self, data: Dict[str, pd.DataFrame], tickers: List[str]) -> Dict[str, Dict[str, Optional[Dict]]]:
+        """
+        Train models for multiple tickers concurrently.
 
         Args:
             data (Dict[str, pd.DataFrame]): Historical data for tickers.
-            tickers (List[str]): List of symbols.
+            tickers (List[str]): List of ticker symbols.
 
         Returns:
-            Dict[str, Any]: {ticker: model} for successfully trained/loaded models.
+            Dict[str, Dict[str, Optional[Dict]]]: Dictionary of trained models per ticker and model type.
         """
-        results = Parallel(n_jobs=self.config["parallel_jobs"])(
-            delayed(self.train_model)(data.get(ticker, pd.DataFrame()), ticker) for ticker in tickers
-        )
-        return {ticker: model for ticker, model in zip(tickers, results) if model is not None}
+        models = {ticker: {model_type: None for model_type in self.model_types} for ticker in tickers}
+        tasks = [(ticker, model_type, data.get(ticker)) for ticker in tickers for model_type in self.model_types]
 
-    def compute_rsi(self, prices: pd.Series, period: int = 14) -> pd.Series:
-        delta = prices.diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        rs = gain / loss
-        return 100 - (100 / (1 + rs))
+        def train_task(ticker: str, model_type: str, df: pd.DataFrame) -> tuple:
+            return ticker, model_type, self.train_model(df, ticker, model_type)
 
-    def compute_macd(self, prices: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.DataFrame:
-        ema_fast = prices.ewm(span=fast, adjust=False).mean()
-        ema_slow = prices.ewm(span=slow, adjust=False).mean()
-        macd = ema_fast - ema_slow
-        signal_line = macd.ewm(span=signal, adjust=False).mean()
-        hist = macd - signal_line
-        return pd.DataFrame({"macd": macd, "signal": signal_line, "hist": hist})
+        try:
+            with ThreadPoolExecutor(max_workers=self.parallel_jobs) as executor:
+                results = list(executor.map(lambda x: train_task(*x), tasks))
+            for ticker, model_type, result in results:
+                models[ticker][model_type] = result
+                logger.debug(f"Completed training {model_type} model for {ticker}")
+            logger.info(f"Trained models for {len(tickers)} tickers: {tickers}")
+            return models
+        except Exception as e:
+            logger.error(f"Error in concurrent training: {e}")
+            return models
+
+    def predict(self, df: pd.DataFrame, ticker: str, model_type: str) -> Optional[np.ndarray]:
+        """
+        Generate predictions using a trained model.
+
+        Args:
+            df (pd.DataFrame): Input data for prediction.
+            ticker (str): Ticker symbol.
+            model_type (str): Model type.
+
+        Returns:
+            Optional[np.ndarray]: Predicted values or None if failed.
+        """
+        try:
+            model_dict = self._load_model_from_cache(ticker, model_type)
+            if not model_dict:
+                logger.error(f"No model found for {ticker} ({model_type})")
+                return None
+
+            model = model_dict["model"]
+            scaler = model_dict["scaler"]
+            X, _, _ = self._prepare_data(df, model_type)
+            if X is None:
+                logger.error(f"Failed to prepare data for prediction for {ticker} ({model_type})")
+                return None
+
+            if model_type == "lstm":
+                predictions = model.predict(X, verbose=0).flatten()
+            else:
+                predictions = model.predict(X)
+            logger.debug(f"Generated {len(predictions)} predictions for {ticker} using {model_type}")
+            return predictions
+        except Exception as e:
+            logger.error(f"Error generating predictions for {ticker} ({model_type}): {e}")
+            return None

@@ -1,9 +1,12 @@
-alpaca-py
 pandas
-numpy
-PyYAML
-asyncio-throttle
-loguru
-scikit-learn
-joblib # For concurrent training
+numpy 
+yfinance 
+scikit-learn 
+keras 
+tensorflow 
+loguru 
+alpaca-py==0.28.1  
+joblib 
+pyyaml 
 python-dotenv
+tvdatafeed==2.0.0

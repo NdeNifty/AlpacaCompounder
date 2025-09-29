@@ -1,176 +1,173 @@
-#!/usr/bin/env python3
 """
-Main entry point for Alpaca Trading Bot, replicating OANDA's compounder.
+Main script for running the AlpacaCompounder trading bot in backtest or live mode.
 """
 import asyncio
-import logging
-from datetime import datetime
-from typing import Dict, Any
-import yaml
-import os
-from dotenv import load_dotenv  # Added for environment variables
-from loguru import logger
+from typing import Dict, List
 import pandas as pd
-
+import yaml
+from loguru import logger
 from data_fetcher import DataFetcher
-from strategy import MLMomentumStrategy
 from model_trainer import ModelTrainer
+from strategy import MLMomentumStrategy as Strategy
 from risk_manager import RiskManager
 from order_manager import OrderManager
-from utils import setup_logging
+import os
 
 
-def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
+async def run_backtest(config: Dict) -> Dict:
     """
-    Load config with environment variables for sensitive data.
-
-    Loads api_key and api_secret from .env, other params from config.yaml.
+    Run a backtest simulation for the trading bot.
 
     Args:
-        config_path (str): Path to config.yaml.
+        config (Dict): Configuration dictionary with bot settings.
 
     Returns:
-        Dict[str, Any]: Configuration dictionary.
-
-    Raises:
-        FileNotFoundError: If config.yaml or .env is missing.
-        ValueError: If config.yaml is empty/malformed or env vars are missing.
+        Dict: Backtest results (trades, PnL, metrics).
     """
-    # Load environment variables
-    load_dotenv()
-    api_key = os.getenv("ALPACA_API_KEY")
-    api_secret = os.getenv("ALPACA_API_SECRET")
-    if not api_key or not api_secret:
-        raise ValueError("Missing ALPACA_API_KEY or ALPACA_API_SECRET in .env file.")
-
     try:
-        if not os.path.exists(config_path):
-            raise FileNotFoundError(f"Config file '{config_path}' not found. Please create it from config.example.yaml.")
-        if os.path.getsize(config_path) == 0:
-            raise ValueError(f"Config file '{config_path}' is empty. Please populate it with contents from config.example.yaml.")
+        logger.info("Starting backtest")
+        # Initialize components
+        data_fetcher = DataFetcher(config)
+        model_trainer = ModelTrainer(config)
+        strategy = Strategy(config)
+        risk_manager = RiskManager(config)
+        order_manager = OrderManager(config)
 
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
-        if config is None:
-            raise ValueError(f"Failed to parse {config_path}: File is empty or malformed. Ensure it matches config.example.yaml.")
-        
-        # Add environment variables to config
-        config["api_key"] = api_key
-        config["api_secret"] = api_secret
-        logger.info("Config loaded successfully.")
-        return config
-    except FileNotFoundError as e:
-        logger.error(str(e))
-        raise
-    except yaml.YAMLError as e:
-        logger.error(f"Invalid YAML in {config_path}: {e}. Check syntax against config.example.yaml.")
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error loading {config_path}: {e}")
-        raise
+        # Fetch tickers and historical data
+        tickers = await data_fetcher.get_tickers()
+        if not tickers:
+            logger.error("No tickers available; aborting backtest")
+            return {"trades": 0, "pnl": 0.0, "portfolio_value": config.get("initial_capital", 10000.0), "metrics": {}}
 
+        data = await data_fetcher.get_historical_data(tickers)
+        if not data:
+            logger.error("No data fetched; aborting backtest")
+            return {"trades": 0, "pnl": 0.0, "portfolio_value": config.get("initial_capital", 10000.0), "metrics": {}}
 
-async def run_backtest(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Run backtest over historical data."""
-    logger.info("Starting backtest.")
-    fetcher = DataFetcher(config)
-    trainer = ModelTrainer(config)
-    strategy = MLMomentumStrategy(config["lookback_period"], config["prediction_threshold"])
-    risk_mgr = RiskManager(config)
-    results = {"trades": [], "pnl": 0.0, "portfolio_value": config["initial_capital"]}
+        # Select top stocks
+        top_tickers = data_fetcher.select_top_stocks(data)
+        if not top_tickers:
+            logger.error("No stocks selected; aborting backtest")
+            return {"trades": 0, "pnl": 0.0, "portfolio_value": config.get("initial_capital", 10000.0), "metrics": {}}
 
-    tickers = await fetcher.get_tickers()
-    data = await fetcher.get_historical_data(tickers)
-    top_tickers = await fetcher.select_top_stocks(data, config["max_trading_stocks"])
+        # Train models (synchronous call)
+        models = model_trainer.train_models_concurrent(data, top_tickers)
+        if not any(models[ticker] for ticker in models):
+            logger.error("No models trained; aborting backtest")
+            return {"trades": 0, "pnl": 0.0, "portfolio_value": config.get("initial_capital", 10000.0), "metrics": {}}
 
-    models = trainer.train_models_concurrent(data, top_tickers)
-    logger.info(f"Trained models for {len(models)} stocks.")
+        # Simulate trading
+        portfolio_value = config.get("initial_capital", 10000.0)
+        trades = []
+        total_pnl = 0.0
 
-    for ticker in top_tickers:
-        df = data.get(ticker, pd.DataFrame())
-        if df.empty:
-            continue
-        signals = strategy.generate_signals(df, models.get(ticker))
-        for timestamp, signal in signals.items():
-            if signal["action"] == "buy":
-                size = risk_mgr.calculate_position_size(ticker, signal["price"], "entry")
-                trade = await risk_mgr.simulate_trade(ticker, signal["action"], size, signal["price"])
-                results["trades"].append(trade)
-                results["pnl"] += trade["pnl"]
-                results["portfolio_value"] += trade["pnl"]
-                logger.info(f"Simulated {signal['action']} {size} shares of {ticker} at {signal['price']}")
+        for ticker in top_tickers:
+            df = data.get(ticker)
+            if df is None or df.empty:
+                logger.warning(f"No data for {ticker}; skipping")
+                continue
 
-    logger.info(f"Backtest complete. PnL: ${results['pnl']:.2f}, Portfolio: ${results['portfolio_value']:.2f}")
-    return results
-
-
-async def run_live(config: Dict[str, Any]) -> None:
-    """Run live trading with continuous scanning."""
-    logger.info("Starting live trading.")
-    fetcher = DataFetcher(config)
-    trainer = ModelTrainer(config)
-    strategy = MLMomentumStrategy(config["lookback_period"], config["prediction_threshold"])
-    risk_mgr = RiskManager(config)
-    order_mgr = OrderManager(config)
-
-    last_train = datetime.now()
-    last_scan = datetime.now()
-    current_tickers = []
-    models = {}
-
-    while True:
-        try:
-            if (datetime.now() - last_scan).seconds >= config["scan_interval"]:
-                data = await fetcher.get_historical_data(await fetcher.get_tickers())
-                current_tickers = await fetcher.select_top_stocks(data, config["max_trading_stocks"])
-                last_scan = datetime.now()
-                logger.info(f"Selected top {len(current_tickers)}: {current_tickers}")
-
-            if (datetime.now() - last_train).days >= config["retrain_interval"] or not models:
-                data = await fetcher.get_historical_data(current_tickers)
-                models = trainer.train_models_concurrent(data, current_tickers)
-                last_train = datetime.now()
-                logger.info(f"Retrained models for {len(models)} stocks.")
-
-            data = await fetcher.get_historical_data(current_tickers)
-            for ticker in current_tickers:
-                df = data.get(ticker, pd.DataFrame())
-                if len(df) < config["lookback_period"]:
+            # Generate predictions
+            for model_type in config.get("model_types", ["random_forest"]):
+                predictions = model_trainer.predict(df, ticker, model_type)
+                if predictions is None:
+                    logger.warning(f"No predictions for {ticker} ({model_type}); skipping")
                     continue
-                signals = strategy.generate_signals(df.tail(config["lookback_period"]), models.get(ticker))
-                latest_signal = list(signals.values())[-1] if signals else None
-                if latest_signal and latest_signal["action"] != "hold":
-                    size = risk_mgr.calculate_position_size(ticker, latest_signal["price"], "entry")
-                    order = await order_mgr.place_order(ticker, latest_signal["action"], size)
+
+                # Generate signals
+                try:
+                    signals = strategy.generate_signals(df, predictions, config)
+                    if signals is None or not isinstance(signals, pd.DataFrame) or signals.empty:
+                        logger.warning(f"No valid signals for {ticker} ({model_type}); skipping")
+                        continue
+                except Exception as e:
+                    logger.error(f"Error generating signals for {ticker} ({model_type}): {e}")
+                    continue
+
+                # Simulate trades
+                for _, signal in signals.iterrows():
+                    position_size = risk_manager.calculate_position_size(portfolio_value, signal["price"])
+                    if position_size <= 0:
+                        continue
+
+                    order = order_manager.simulate_order(ticker, signal["signal"], signal["price"], position_size)
                     if order:
-                        await risk_mgr.place_stop_loss(ticker, order["id"], latest_signal["price"])
-                        logger.info(f"Placed {latest_signal['action']} order for {ticker}: {order}")
-        except Exception as e:
-            logger.error(f"Live loop error: {e}")
-            await asyncio.sleep(60)
+                        trades.append(order)
+                        trade_pnl = order["pnl"]
+                        total_pnl += trade_pnl
+                        portfolio_value += trade_pnl
+                        logger.debug(f"Trade executed for {ticker}: signal={signal['signal']}, price={signal['price']}, pnl={trade_pnl}")
 
-        await asyncio.sleep(config["scan_interval"])
+        # Calculate metrics
+        metrics = {
+            "win_rate": sum(1 for trade in trades if trade["pnl"] > 0) / len(trades) if trades else 0.0,
+            "avg_daily_return": total_pnl / config.get("simulation_days", 252),
+            "sharpe_ratio": (total_pnl / portfolio_value) / 0.1 if portfolio_value > 0 else 0.0,
+            "max_drawdown": 0.0  # Simplified; implement actual drawdown calculation
+        }
 
+        results = {
+            "trades": len(trades),
+            "pnl": total_pnl,
+            "portfolio_value": portfolio_value,
+            "metrics": metrics
+        }
+        logger.info(f"Backtest completed: {results}")
+        return results
+    except Exception as e:
+        logger.error(f"Error in backtest: {e}")
+        return {"trades": 0, "pnl": 0.0, "portfolio_value": config.get("initial_capital", 10000.0), "metrics": {}}
+
+async def run_live(config: Dict) -> None:
+    """
+    Run the bot in live or paper trading mode.
+
+    Args:
+        config (Dict): Configuration dictionary with bot settings.
+    """
+    logger.info(f"Starting {config.get('mode', 'live')} trading")
+    # Implement live trading logic (placeholder)
+    pass
+
+def load_config() -> Dict:
+    """
+    Load configuration from config.yaml.
+
+    Returns:
+        Dict: Configuration dictionary.
+    """
+    try:
+        with open("config.yaml", "r") as f:
+            config = yaml.safe_load(f)
+        logger.info("Loaded configuration from config.yaml")
+        return config
+    except Exception as e:
+        logger.error(f"Error loading config: {e}")
+        return {}
 
 async def main():
-    """Main runner."""
-    try:
-        config = load_config()
-    except Exception as e:
-        logger.error(f"Failed to load configuration: {e}")
+    """
+    Main entry point for the trading bot.
+    """
+    config = load_config()
+    if not config:
+        logger.error("Failed to load config; exiting")
         return
 
-    setup_logging(config["log_level"], config["log_file"])
-    config["mode"] = config.get("mode", "backtest")
+    # Configure logging
+    log_dir = config.get("log_dir", "logs")
+    if not os.path.exists(log_dir):
+        os.makedirs(log_dir, exist_ok=True)
+    logger.add(os.path.join(log_dir, "trading_bot.log"), rotation="50 MB", retention="7 days")
 
-    if config["mode"] == "backtest":
+    mode = config.get("mode", "backtest")
+    if mode == "backtest":
         results = await run_backtest(config)
-        print(f"Sample Output:\nTotal Trades: {len(results['trades'])}\nNet PnL: ${results['pnl']:.2f}\nPortfolio: ${results['portfolio_value']:.2f}")
-    elif config["mode"] == "live":
+        print(f"Sample Output:\nTotal Trades: {results['trades']}\nNet PnL: ${results['pnl']:.2f}\nPortfolio: ${results['portfolio_value']:.2f}\nMetrics: {results['metrics']}")
+    elif mode in ["paper", "live"]:
         await run_live(config)
     else:
-        logger.error(f"Unknown mode: {config['mode']}")
-
+        logger.error(f"Invalid mode: {mode}")
 
 if __name__ == "__main__":
     asyncio.run(main())
