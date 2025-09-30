@@ -10,3 +10,4 @@ joblib
 pyyaml 
 python-dotenv
 tvdatafeed==2.0.0
+alpaca-py

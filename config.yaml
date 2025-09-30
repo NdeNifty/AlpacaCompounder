@@ -1,9 +1,10 @@
 # Core Settings
-mode: "backtest"  # Options: backtest, paper, live
-base_url: "https://paper-api.alpaca.markets/v2"
+mode: "paper"  # Options: backtest, paper, live
+base_url: "https://paper-api.alpaca.markets"  # Alpaca trading API for paper mode
+live_url: "https://api.alpaca.markets"  # Alpaca trading API for live mode
 
 # Data Source
-data_source_preference: "auto"  # Options: yfinance, tvdatafeed, auto (tries yfinance first, then tvdatafeed)
+data_source_preference: "yfinance"  # Use yfinance for historical data in all modes
 
 # Trading Universe
 num_top_stocks: 5
@@ -12,12 +13,16 @@ tickers: ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "TSLA", "GOOGL", "AMZN", "NVDA", 
 asset_class: "us_equity"
 tradable_only: true
 exclude_otc: true
-drop_old_stocks: true  # Whether to remove models for stocks no longer in top
+drop_old_stocks: true  # Remove models for stocks no longer in top
+max_cache_files: 2500  # Rolled back to 2500
+min_avg_volume: 100000  # Minimum average daily volume
+position_sizing_mode: allocation  # 'risk' or 'allocation'
+allocation_per_round: 0.33  # 33% of capital per round, divided among top stocks
 
 # Data Fetching
 historical_years: 1
 timeframe: "1h"
-trading_hours_per_day: 7  # Approximate trading hours per day for stocks
+trading_hours_per_day: 7  # Approximate trading hours per day
 score_lookback_days: 30
 scan_interval_min: 15
 batch_size: 200
@@ -27,22 +32,22 @@ cache_dir: "data_cache"
 
 # Model Training
 model_types: ["random_forest", "gradient_boosting", "lstm"]
-prediction_type: "regression"  # Options: regression, classification (future extension)
+prediction_type: "regression"
 ensemble_method: "average"
 n_estimators: 100
 max_depth: 10
 lstm_seq_len: 20
 lstm_epochs: 20
 lstm_batch_size: 32
-parallel_jobs: 4
+parallel_jobs: 2  # Reduced for stability
 train_features: ["close", "sma", "rsi", "macd", "volume", "volatility"]
 train_target: "close"
 train_split: 0.8
 retrain_interval_days: 7
 lookback_period: 20
-prediction_threshold: 0.015  # For buy/sell change threshold
-buy_threshold: 0.015
-sell_threshold: -0.015
+prediction_threshold: 0.01
+buy_threshold: 0.01
+sell_threshold: -0.01
 
 # Technical Indicators
 rsi_period: 14
@@ -50,6 +55,7 @@ macd_fast: 12
 macd_slow: 26
 macd_signal: 9
 sma_period: 20
+signal_threshold: 0.5
 
 # Risk Management
 initial_capital: 10000.0
@@ -59,10 +65,11 @@ take_profit_pct: 0.10
 max_position_pct: 0.50
 leverage: 1.0
 slippage_pct: 0.001
-commission_per_share: 0.0
+commission_per_share: 0.005
 max_trades: 20  # For backtest limit
 signal_window_days: 30
 use_bracket_orders: true  # Use Alpaca bracket orders for SL/TP in live/paper
+long_only: true  # Enable long-only mode to avoid unintended shorts
 
 # Simulation Parameters
 session_hours: 4  # Hours per simulated session (backtest runs full data)
@@ -70,5 +77,6 @@ interval_min: 5  # Simulation step interval in minutes (for live, uses scan_inte
 
 # Logging
 log_level: "INFO"
+log_dir: logs
 log_file: "logs/trading_bot.log"
 model_metrics_log: "logs/model_metrics.log"
